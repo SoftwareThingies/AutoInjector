@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="../tests/AutoInjector.Tests.csproj" />
+  <Project Path="AutoInjector.csproj" />
+</Solution>
