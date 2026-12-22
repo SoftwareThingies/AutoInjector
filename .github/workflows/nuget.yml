@@ -48,10 +48,11 @@ jobs:
         run: |
           git fetch --tags --force
 
-          LAST_TAG="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
-          BASE_VERSION="${LAST_TAG#v}"
-          if [ -z "$BASE_VERSION" ]; then
-            BASE_VERSION="$(python3 - <<'PY'
+          # The csproj holds the version of the last release attempt. It counts as released when
+          # its tag exists or NuGet.org already has it (the tag covers the few minutes NuGet.org
+          # needs to index a new upload). An unreleased version is published again without a bump,
+          # so a failed release is retried by the next run.
+          CURRENT_VERSION="$(python3 - <<'PY'
           from pathlib import Path
           import re
 
@@ -59,6 +60,29 @@ jobs:
           print(re.search(r"<Version>([^<]+)</Version>", text).group(1))
           PY
           )"
+
+          PUBLISHED=false
+          if git rev-parse --quiet --verify "refs/tags/v$CURRENT_VERSION" >/dev/null; then
+            PUBLISHED=true
+          else
+            # The v3 flat container only accepts lowercase package IDs and lists unlisted versions too.
+            VERSIONS_URL="https://api.nuget.org/v3-flatcontainer/softwarethingies.autoinjector/index.json"
+            HTTP_STATUS="$(curl --silent --show-error --output "$RUNNER_TEMP/nuget-versions.json" --write-out '%{http_code}' "$VERSIONS_URL")"
+            if [ "$HTTP_STATUS" = "200" ]; then
+              if jq -e --arg v "$CURRENT_VERSION" '.versions | index($v) != null' "$RUNNER_TEMP/nuget-versions.json" >/dev/null; then
+                PUBLISHED=true
+              fi
+            elif [ "$HTTP_STATUS" != "404" ]; then
+              echo "Unexpected HTTP $HTTP_STATUS from $VERSIONS_URL"
+              exit 1
+            fi
+          fi
+          echo "Version in csproj: $CURRENT_VERSION (published: $PUBLISHED)"
+
+          RELEASE=false
+          if { [ "${{ github.event_name }}" = "push" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; } \
+            && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            RELEASE=true
           fi
 
           COMMIT_MESSAGE="$(git log -1 --pretty=%B)"
@@ -83,9 +107,15 @@ jobs:
           fi
 
           IFS='.' read -r MAJOR MINOR PATCH <<EOF
-          $BASE_VERSION
+          $CURRENT_VERSION
           EOF
 
+          BUMPED=false
+          if [ "$PUBLISHED" = "false" ]; then
+            BUMP="none"
+            echo "$CURRENT_VERSION is not on NuGet.org yet; using it without a version bump."
+          else
+          BUMPED=true
           case "$SOURCE_BRANCH" in
             breaking/*|breaking-*)
               MAJOR=$((MAJOR + 1))
@@ -107,6 +137,7 @@ jobs:
               BUMP="patch"
               ;;
           esac
+          fi
 
           VERSION="$MAJOR.$MINOR.$PATCH"
           PACKAGE_VERSION="$VERSION"
@@ -121,6 +152,8 @@ jobs:
           echo "source_branch=$SOURCE_BRANCH" >> "$GITHUB_OUTPUT"
           echo "source_pr_number=$SOURCE_PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
+          echo "bumped=$BUMPED" >> "$GITHUB_OUTPUT"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
           echo "Calculated version: $VERSION ($BUMP from '${SOURCE_BRANCH:-direct-main-commit}')"
           echo "Package version: $PACKAGE_VERSION"
 
@@ -150,7 +183,7 @@ jobs:
           -p:InformationalVersion=${{ steps.version.outputs.semver }}
 
       - name: Update project version
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.version.outputs.release == 'true' && steps.version.outputs.bumped == 'true'
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -178,7 +211,7 @@ jobs:
           PY
 
       - name: Commit project version
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.version.outputs.release == 'true' && steps.version.outputs.bumped == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -207,7 +240,7 @@ jobs:
       - name: NuGet login
         id: nuget-login
         if: >-
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          steps.version.outputs.release == 'true' ||
           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         uses: NuGet/login@v1
         with:
@@ -215,7 +248,7 @@ jobs:
 
       - name: Publish to NuGet.org
         if: >-
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          steps.version.outputs.release == 'true' ||
           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
@@ -226,7 +259,7 @@ jobs:
             --skip-duplicate
 
       - name: Unlist merged pull request pre-releases
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.version.outputs.source_pr_number != ''
+        if: steps.version.outputs.release == 'true' && steps.version.outputs.source_pr_number != ''
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
           PR_NUMBER: ${{ steps.version.outputs.source_pr_number }}
@@ -261,7 +294,7 @@ jobs:
           done <<< "$VERSIONS"
 
       - name: Tag release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.version.outputs.release == 'true'
         run: |
           git tag "${{ steps.version.outputs.tag }}"
           git push origin "${{ steps.version.outputs.tag }}"
