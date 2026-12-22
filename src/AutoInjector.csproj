@@ -7,7 +7,6 @@
         <AssemblyName>SoftwareThingies.AutoInjector</AssemblyName>
         <RootNamespace>SoftwareThingies.AutoInjector</RootNamespace>
         <PackageId>SoftwareThingies.AutoInjector</PackageId>
-        <PackageLicenseFile>LICENSE</PackageLicenseFile>
         <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
         <Version>1.0.1</Version>
         <AssemblyVersion>1.0.1.0</AssemblyVersion>
